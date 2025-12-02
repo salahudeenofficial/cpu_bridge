@@ -1,0 +1,550 @@
+ CPU BRIDGE – FINAL DEVELOPER SPEC
+for Virtual Try-On System
+
+1. Role of the CPU Bridge
+The CPU Bridge is the orchestrator + scheduler between:
+
+Backend Gateway (user/API world)
+
+GPU Servers (Flux & Qwen)
+
+Asset Service (output writer + Kafka producer)
+
+Kafka (vton.completed.raw & vton.completed.public)
+
+MinIO (input image storage, read-only)
+
+DB (job tracking)
+
+The CPU Bridge is responsible for:
+
+Job lifecycle management (QUEUED → RUNNING → SUCCESS/FAILED/TIMEOUT)
+
+Scheduling jobs to GPU nodes (using /gpu/status + /tryon)
+
+Reading input images from MinIO and sending them as multipart to GPU
+
+Consuming completion events from Kafka (produced by Asset Service)
+
+Publishing simplified completion events to another Kafka topic for Backend Gateway / Notifications
+
+Exposing REST APIs to Backend Gateway for:
+
+creating jobs
+
+checking job status
+
+Bridge never handles final image bytes out to user; only metadata/URLs.
+
+2. External APIs (Backend Gateway → CPU Bridge)
+2.1 POST /bridge/tryon – Create a Try-On Job
+Caller: Backend Gateway
+Purpose: Register a new VTON job after all user-level validation is done.
+
+Headers
+X-Internal-Auth: <GATEWAY_TO_BRIDGE_SECRET>
+
+Content-Type: application/json
+
+Request Body
+{
+  "user_id": "U1",
+  "session_id": "S1",
+  "provider": "flux",   // or "qwen"
+  "storage_keys": {
+    "user_image": "vton-inputs-private/U1/S1/J123/user.png",
+    "user_mask": "vton-inputs-private/U1/S1/J123/mask.png",
+    "garment_image": "vton-inputs-private/U1/S1/J123/garment.png"
+  },
+  "config": {
+    "seed": 42,
+    "steps": 30,
+    "guidance_scale": 5.0
+  }
+}
+All business validation (auth, limits, inputs) is done in Backend Gateway.
+Bridge assumes the request is from a trusted internal service.
+
+Behavior
+Validate shape of request JSON.
+
+Generate a job_id (UUID).
+
+Insert a row in vton_jobs with:
+
+job_id
+
+user_id
+
+session_id
+
+provider
+
+storage_keys
+
+config
+
+status = "QUEUED"
+
+created_at = now()
+
+Return job_id.
+
+Success Response
+HTTP 201 Created
+{
+  "job_id": "J123",
+  "status": "QUEUED"
+}
+Failure Cases
+400 – malformed payload
+
+401 – missing/invalid internal auth
+
+503 – DB down or internal error
+
+2.2 GET /bridge/tryon/{job_id} – Get Job Status
+Caller: Backend Gateway (for UI polling / API result)
+
+Success Example
+{
+  "job_id": "J123",
+  "user_id": "U1",
+  "session_id": "S1",
+  "provider": "flux",
+  "status": "SUCCESS",
+  "output_image_url": "s3://private/vton-outputs/U1/S1/J123/result.png",
+  "error": null,
+  "gpu_node_id": "flux-gpu-1",
+  "created_at": "2025-11-28T12:00:00Z",
+  "started_at": "2025-11-28T12:00:02Z",
+  "finished_at": "2025-11-28T12:00:04Z"
+}
+Status values:
+
+QUEUED
+
+RUNNING
+
+SUCCESS
+
+FAILED
+
+TIMEOUT
+
+Bridge never streams the final image – just metadata.
+
+3. Internal Data Model – vton_jobs Table
+Suggested schema:
+
+Column	Type	Notes
+job_id (PK)	UUID/str	Primary key
+user_id	str	For ownership & analytics
+session_id	str	Per-session grouping
+provider	str	"flux" or "qwen"
+storage_keys	JSON	MinIO keys for input images
+config	JSON	Model config (seed, steps, etc.)
+status	str	QUEUED/RUNNING/SUCCESS/FAILED/TIMEOUT
+gpu_node_id	str?	Node that processed the job
+output_image_url	str?	Where Asset Service stored the result
+error	str?	Error message for FAILED/TIMEOUT
+created_at	timestamp	Job created time
+started_at	timestamp?	Set when dispatched to GPU
+finished_at	timestamp?	Set on completion
+updated_at	timestamp	Last update
+Indexes:
+
+(status, created_at) – for scheduler
+
+user_id – for user history queries
+
+4. Scheduler Responsibilities (CPU Bridge → GPU)
+The Bridge runs a dispatcher loop to send jobs to GPU nodes.
+
+4.1 GPU Node Config
+In config.yaml:
+
+gpu_nodes:
+  - node_id: "flux-gpu-1"
+    base_url: "https://flux-gpu-1.internal:8000"
+    provider: "flux"
+  - node_id: "flux-gpu-2"
+    base_url: "https://flux-gpu-2.internal:8000"
+    provider: "flux"
+  - node_id: "qwen-gpu-1"
+    base_url: "https://qwen-gpu-1.internal:8000"
+    provider: "qwen"
+Only send Flux jobs to provider: flux nodes, Qwen jobs to provider: qwen nodes.
+
+4.2 GPU Status Check – /gpu/status
+Before assigning a job to a node, Bridge calls:
+
+GET {base_url}/gpu/status
+X-Internal-Auth: <BRIDGE_TO_GPU_SECRET>
+GPU response examples:
+
+{
+  "node_id": "flux-gpu-1",
+  "busy": false,
+  "current_job_id": null,
+  "queue_length": 0
+}
+{
+  "node_id": "flux-gpu-1",
+  "busy": true,
+  "current_job_id": "J123",
+  "queue_length": 1
+}
+If busy: true, try next node.
+If all nodes busy → job remains QUEUED until next cycle.
+
+4.3 Sending Job to GPU – /tryon
+Once a free GPU node is found:
+
+Bridge uses its read-only MinIO credentials to download:
+
+storage_keys.user_image
+
+storage_keys.user_mask (Flux)
+
+storage_keys.garment_image
+
+Bridge sends:
+
+POST {base_url}/tryon
+X-Internal-Auth: <BRIDGE_TO_GPU_SECRET>
+Content-Type: multipart/form-data
+Fields (for Flux):
+
+job_id
+
+user_id
+
+session_id
+
+provider="flux"
+
+user_image (binary file)
+
+user_mask (binary file)
+
+garment_image (binary file)
+
+config (JSON string)
+
+Fields (for Qwen):
+
+job_id
+
+user_id
+
+session_id
+
+provider="qwen"
+
+masked_user_image (binary)
+
+garment_image (binary)
+
+config (JSON string)
+
+GPU Responses:
+✅ Accepted:
+
+HTTP 202 Accepted
+X-Node-Id: flux-gpu-1
+{
+  "job_id": "J123",
+  "status": "ACCEPTED",
+  "node_id": "flux-gpu-1"
+}
+Bridge behavior:
+
+Update job:
+
+status = "RUNNING"
+
+gpu_node_id = "flux-gpu-1"
+
+started_at = now()
+
+⛔ Busy:
+
+HTTP 429 Too Many Requests
+Retry-After: 1
+X-Node-Id: flux-gpu-1
+{
+  "job_id": "J123",
+  "status": "REJECTED_BUSY",
+  "node_id": "flux-gpu-1"
+}
+Bridge behavior:
+
+Try another node.
+
+If all nodes 429 → leave job QUEUED, will retry in next scheduler pass.
+
+⛔ Unauthorized:
+
+HTTP 401 Unauthorized
+→ Misconfig of secret; log critical and alert.
+
+5. Kafka Integration (Result Handling)
+5.1 Topic: vton.completed.raw (IN)
+Produced by Asset Service after GPU → Asset callback.
+
+Message example (SUCCESS):
+
+{
+  "job_id": "J123",
+  "user_id": "U1",
+  "session_id": "S1",
+  "provider": "flux",
+  "status": "SUCCESS",
+  "output_image_url": "s3://private/vton-outputs/U1/S1/J123/result.png",
+  "inference_time_ms": 1234,
+  "model_version": "flux-v1.0.0",
+  "node_id": "flux-gpu-1",
+  "error": null,
+  "meta": {
+    "input_resolution": "768x1024"
+  }
+}
+Message example (FAILED):
+
+{
+  "job_id": "J123",
+  "status": "FAILED",
+  "error": "CUDA_OOM",
+  "node_id": "flux-gpu-1"
+}
+5.2 Consumer Behavior
+For each message:
+
+Look up job_id in DB.
+
+If found:
+
+Set:
+
+status = event.status (SUCCESS or FAILED)
+
+output_image_url (if success)
+
+error (if failure)
+
+gpu_node_id = node_id (if provided)
+
+finished_at = now()
+
+Publish simplified event to vton.completed.public.
+
+5.3 Topic: vton.completed.public (OUT)
+Simplified, frontend-oriented event:
+
+{
+  "job_id": "J123",
+  "user_id": "U1",
+  "session_id": "S1",
+  "provider": "flux",
+  "status": "SUCCESS",
+  "output_image_url": "s3://private/vton-outputs/U1/S1/J123/result.png",
+  "error": null
+}
+Consumers:
+
+Backend Gateway (for WebSockets / polling)
+
+Notification Service (push notifications)
+
+6. Watchdog – Timeout Handling
+Bridge must periodically:
+
+Query vton_jobs where:
+
+status = "RUNNING"
+
+now - started_at > TIMEOUT_SECONDS (e.g. 120s)
+
+For each such job:
+
+Update:
+
+status = "TIMEOUT"
+
+error = "GPU_TIMEOUT"
+
+finished_at = now()
+
+Optionally publish FAILED/TIMEOUT event to vton.completed.public.
+
+This makes the system robust against:
+
+GPU crashes
+
+Asset Service failure
+
+Lost Kafka messages
+
+7. Security & Secrets
+7.1 Internal Auth
+X-Internal-Auth: <GATEWAY_TO_BRIDGE_SECRET> for Gateway → Bridge
+
+X-Internal-Auth: <BRIDGE_TO_GPU_SECRET> for Bridge → GPU
+
+Secrets come from env/config (generated via openssl rand -hex 32).
+
+Bridge must:
+
+Validate header on incoming /bridge/tryon and /bridge/tryon/{job_id}
+
+Attach header on all outgoing /tryon and /gpu/status
+
+7.2 Networking
+Expose CPU Bridge only within internal network/VPC.
+
+No public internet entry point.
+
+7.3 MinIO Access
+Bridge has read-only credentials for vton-inputs-private bucket.
+
+No write access to outputs – handled by Asset Service.
+
+8. Health & Metrics
+8.1 /health
+Example:
+
+{
+  "status": "ok",
+  "db_connected": true,
+  "kafka_connected": true,
+  "gpu_nodes_reachable": true
+}
+8.2 /metrics (Prometheus)
+Suggested metrics:
+
+vton_jobs_queued
+
+vton_jobs_running
+
+vton_jobs_success_total
+
+vton_jobs_failed_total
+
+vton_jobs_timeout_total
+
+vton_scheduler_loop_duration_ms
+
+vton_kafka_raw_lag
+
+vton_kafka_public_lag
+
+9. Logging Requirements
+All logs JSON-structured, examples:
+
+{
+  "event": "job_created",
+  "job_id": "J123",
+  "status": "QUEUED",
+  "user_id": "U1",
+  "provider": "flux"
+}
+{
+  "event": "job_dispatched",
+  "job_id": "J123",
+  "gpu_node_id": "flux-gpu-1",
+  "provider": "flux"
+}
+{
+  "event": "job_result_consumed",
+  "job_id": "J123",
+  "status": "SUCCESS",
+  "gpu_node_id": "flux-gpu-1"
+}
+{
+  "event": "job_timeout",
+  "job_id": "J999",
+  "status": "TIMEOUT"
+}
+Important events to log:
+
+job_created
+
+job_dispatched_to_gpu
+
+gpu_busy_retry
+
+job_marked_running
+
+job_result_consumed
+
+job_status_updated
+
+job_timeout
+
+kafka_error
+
+minio_download_error
+
+10. Suggested Repo Structure
+cpu-bridge/
+  app/
+    main.py                # FastAPI entrypoint
+    routers/
+      tryon.py             # /bridge/tryon, /bridge/tryon/{job_id}
+      health.py            # /health, /metrics
+    service/
+      scheduler.py         # dispatcher loop for QUEUED jobs
+      gpu_client.py        # wrapper for /gpu/status and /tryon
+      kafka_consumer.py    # consumes vton.completed.raw
+      kafka_producer.py    # produces vton.completed.public
+      minio_client.py      # read-only MinIO client
+      watchdog.py          # timeout scanner
+      config.py            # loads config/env
+      auth.py              # internal header verification
+  models/
+    db_models.py           # SQLAlchemy models & migrations
+    dto.py                 # Pydantic schemas
+  configs/
+    config.yaml
+  Dockerfile
+  requirements.txt
+  README.md
+11. Deployment Requirements
+Runs as its own microservice (Docker/Kubernetes).
+
+Needs:
+
+DB (Postgres/MySQL)
+
+Kafka
+
+MinIO (read-only)
+
+GPU nodes (internal URLs)
+
+On startup:
+
+Load config
+
+Connect to DB/Kafka
+
+Start:
+
+FastAPI app
+
+scheduler loop
+
+Kafka consumer loop
+
+watchdog loop
+
+Use one consumer group for vton.completed.raw for Bridge.
+
+For scaling:
+
+Multiple Bridge replicas can run if you use:
+
+DB row-level locking (e.g. SELECT ... FOR UPDATE SKIP LOCKED) in scheduler
+
+Kafka consumer group for result topic

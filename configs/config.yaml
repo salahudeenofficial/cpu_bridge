@@ -1,0 +1,198 @@
+# CPU Bridge Configuration File
+# Environment variables override these values (see .env.example)
+
+# Application Settings
+app:
+  name: "cpu-bridge"
+  version: "1.0.0"
+  environment: "production"  # development, staging, production
+  host: "0.0.0.0"
+  port: 8080
+  log_level: "INFO"  # DEBUG, INFO, WARNING, ERROR, CRITICAL
+  log_format: "json"  # json or text
+
+# Authentication Secrets
+auth:
+  # Secret for Backend Gateway → CPU Bridge communication
+  gateway_to_bridge_secret: "${GATEWAY_TO_BRIDGE_SECRET:-123}"
+  
+  # Secret for CPU Bridge → GPU Servers communication
+  bridge_to_gpu_secret: "${BRIDGE_TO_GPU_SECRET:-123}"
+
+# GPU Node Configuration
+gpu_nodes:
+  # Flux Provider Nodes
+  - node_id: "flux-gpu-1"
+    base_url: "${FLUX_GPU_1_URL:-http://64.62.194.202:21592}"
+    provider: "flux"
+    timeout_seconds: 30
+    retry_attempts: 3
+
+# Scheduler Configuration
+scheduler:
+  # Polling interval for checking queues (seconds)
+  poll_interval_seconds: 2
+  
+  # Flux scheduler settings
+  flux:
+    enabled: true
+    poll_interval_seconds: 10
+    max_concurrent_jobs: 10
+    round_robin_enabled: true
+  
+  # Job timeout (seconds) - jobs in RUNNING state older than this are marked TIMEOUT
+  job_timeout_seconds: 120
+  
+  # Watchdog scan interval (seconds)
+  watchdog_scan_interval_seconds: 30
+
+# Queue Configuration
+queues:
+  # Maximum queue size (0 = unlimited)
+  max_size: 10000
+  
+  # Queue timeout for jobs waiting (seconds)
+  # Jobs waiting longer than this will be marked as failed
+  queue_timeout_seconds: 3600
+
+# Kafka Configuration
+kafka:
+  # Kafka broker addresses
+  brokers:
+    - "${KAFKA_BROKER_1:-192.168.86.2:9092}"
+  
+  # Consumer configuration (for vton.completed.raw)
+  consumer:
+    group_id: "cpu-bridge-consumer-group"
+    auto_offset_reset: "latest"  # earliest, latest, none
+    enable_auto_commit: true
+    auto_commit_interval_ms: 5000
+    session_timeout_ms: 30000
+    max_poll_records: 100
+    max_poll_interval_ms: 300000
+    
+  # Producer configuration (for vton.completed.public)
+  producer:
+    acks: "all"  # 0, 1, all
+    retries: 3
+    max_in_flight_requests_per_connection: 5
+    compression_type: "gzip"  # none, gzip, snappy, lz4, zstd
+    batch_size: 16384
+    linger_ms: 10
+    request_timeout_ms: 30000
+    
+  # Topics
+  topics:
+    completed_raw: "vton.completed.raw"
+    completed_public: "vton.completed.public"
+    
+  # Security (if using SASL/SSL)
+  security:
+    enabled: false
+    sasl_mechanism: "PLAIN"  # PLAIN, SCRAM-SHA-256, SCRAM-SHA-512
+    sasl_username: "${KAFKA_SASL_USERNAME:-}"
+    sasl_password: "${KAFKA_SASL_PASSWORD:-}"
+    ssl_enabled: false
+    ssl_cafile: "${KAFKA_SSL_CAFILE:-}"
+    ssl_certfile: "${KAFKA_SSL_CERTFILE:-}"
+    ssl_keyfile: "${KAFKA_SSL_KEYFILE:-}"
+
+# MinIO Configuration
+minio:
+  endpoint: "${MINIO_ENDPOINT:-192.168.86.2:9000}"
+  access_key: "${MINIO_ACCESS_KEY:-admin}"
+  secret_key: "${MINIO_SECRET_KEY:-supersecret}"
+  bucket: "${MINIO_BUCKET:-fashionx-storage}"
+  region: "${MINIO_REGION:-us-east-1}"
+  secure: false  # Use HTTP (not HTTPS)
+  timeout_seconds: 30
+  
+  # Connection pool settings
+  connection_pool:
+    max_connections: 10
+    max_idle_connections: 5
+    connection_timeout_seconds: 10
+
+# PostgreSQL Configuration
+postgresql:
+  # Connection string (takes precedence over individual settings)
+  connection_string: "${DATABASE_URL:-postgresql+asyncpg://nihal:fashionx4031@192.168.86.2:5432/fashionx?sslmode=disable}"
+  
+  # Connection pool settings
+  pool:
+    min_size: 5
+    max_size: 20
+    max_overflow: 10
+    pool_timeout_seconds: 30
+    pool_recycle_seconds: 3600
+  
+  # SSL settings
+  ssl:
+    enabled: false
+    sslmode: "disable"  # disable, allow, prefer, require, verify-ca, verify-full
+
+# Health Check Configuration
+health:
+  enabled: true
+  endpoint: "/health"
+  check_interval_seconds: 30
+  
+  # Health check timeouts
+  db_timeout_seconds: 5
+  kafka_timeout_seconds: 5
+  minio_timeout_seconds: 5
+  gpu_timeout_seconds: 5
+
+# Metrics Configuration (Prometheus)
+metrics:
+  enabled: true
+  endpoint: "/metrics"
+  port: 9090
+  
+  # Metrics collection interval
+  collection_interval_seconds: 15
+
+# HTTP Client Configuration
+http:
+  timeout_seconds: 30
+  max_retries: 3
+  retry_backoff_factor: 2
+  connection_pool_size: 20
+  max_redirects: 5
+
+# Image Download Configuration
+image_download:
+  max_size_mb: 50
+  timeout_seconds: 60
+  chunk_size_bytes: 8192
+  temp_directory: "/tmp/cpu-bridge-downloads"
+  cleanup_temp_files: true
+  cleanup_interval_seconds: 300
+
+# Error Handling
+error_handling:
+  # Maximum retry attempts for failed operations
+  max_retries: 3
+  
+  # Exponential backoff base delay (seconds)
+  backoff_base_delay_seconds: 1
+  
+  # Maximum backoff delay (seconds)
+  backoff_max_delay_seconds: 60
+  
+  # Circuit breaker settings
+  circuit_breaker:
+    enabled: true
+    failure_threshold: 5
+    recovery_timeout_seconds: 60
+    half_open_max_calls: 3
+
+# Development/Debug Settings
+debug:
+  enabled: false
+  log_requests: false
+  log_responses: false
+  log_gpu_calls: false
+  mock_gpu_responses: false
+  mock_kafka: false
+
