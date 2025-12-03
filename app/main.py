@@ -8,14 +8,14 @@ from app.utils.logging import setup_logging
 from app.database.connection import get_db
 from app.service.kafka_service import get_kafka_service
 from app.service.flux_scheduler import FluxScheduler
-# from app.service.watchdog import Watchdog  # Disabled for now
+from app.service.qwen_scheduler import QwenScheduler
 from app.routers import tryon, health
 
 logger = logging.getLogger(__name__)
 
 # Global references to background threads
 flux_scheduler: FluxScheduler = None
-# watchdog: Watchdog = None  # Disabled for now
+qwen_scheduler: QwenScheduler = None
 
 
 def handle_kafka_message(message_data: dict):
@@ -80,10 +80,10 @@ def handle_kafka_message(message_data: dict):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager"""
-    global flux_scheduler  # , watchdog  # Disabled for now
+    global flux_scheduler, qwen_scheduler
     
     # Startup
-    logger.info("Starting CPU Bridge application")
+    logger.info("Starting CPU Bridge application (v1 - with Load Balancer)")
     
     # Initialize configuration and logging
     config = get_config()
@@ -98,15 +98,18 @@ async def lifespan(app: FastAPI):
     kafka_service.start_consumer(handle_kafka_message)
     logger.info("Kafka consumer started")
     
-    # Start scheduler thread
-    flux_scheduler = FluxScheduler()
-    flux_scheduler.start()
-    logger.info("Flux scheduler started")
+    # Start scheduler threads based on provider enablement
+    providers_config = config.get("providers", {})
     
-    # Start watchdog (disabled for now)
-    # watchdog = Watchdog()
-    # watchdog.start()
-    # logger.info("Watchdog started")
+    if providers_config.get("flux", {}).get("enabled", False):
+        flux_scheduler = FluxScheduler()
+        flux_scheduler.start()
+        logger.info("Flux scheduler started")
+    
+    if providers_config.get("qwen", {}).get("enabled", False):
+        qwen_scheduler = QwenScheduler()
+        qwen_scheduler.start()
+        logger.info("Qwen scheduler started")
     
     logger.info("CPU Bridge application started successfully")
     
@@ -115,15 +118,15 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Shutting down CPU Bridge application")
     
-    # if watchdog:
-    #     watchdog.stop()
-    #     watchdog.join(timeout=5.0)
-    #     logger.info("Watchdog stopped")
-    
     if flux_scheduler:
         flux_scheduler.stop()
         flux_scheduler.join(timeout=5.0)
         logger.info("Flux scheduler stopped")
+    
+    if qwen_scheduler:
+        qwen_scheduler.stop()
+        qwen_scheduler.join(timeout=5.0)
+        logger.info("Qwen scheduler stopped")
     
     if kafka_service:
         kafka_service.stop_consumer()

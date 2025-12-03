@@ -17,12 +17,14 @@ class JobStatus(str, Enum):
 class Provider(str, Enum):
     """Provider enumeration"""
     FLUX = "flux"
+    QWEN = "qwen"
 
 
 class StorageKeys(BaseModel):
     """Storage keys for input images"""
-    user_image: str  # Required for Flux
-    user_mask: str  # Required for Flux
+    user_image: Optional[str] = None  # Required for Flux
+    user_mask: Optional[str] = None  # Required for Flux
+    masked_user_image: Optional[str] = None  # Required for Qwen
     garment_image: str
 
 
@@ -98,6 +100,6 @@ class HealthResponse(BaseModel):
     db_connected: bool
     kafka_connected: bool
     minio_connected: bool
-    gpu_nodes_reachable: bool
+    lb_reachable: bool
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 

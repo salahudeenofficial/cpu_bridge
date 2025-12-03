@@ -160,12 +160,25 @@ class Config:
             if not pg_config.get("host") or not pg_config.get("database"):
                 raise ValueError("Missing required configuration: postgresql.connection_string or (postgresql.host and postgresql.database)")
         
-        # Validate at least one GPU node per provider
-        gpu_nodes = self.config.get("gpu_nodes", [])
-        providers = {node.get("provider") for node in gpu_nodes if node.get("provider")}
-        if "flux" not in providers:
-            raise ValueError("At least one Flux GPU node is required")
-        # Only Flux provider is required
+        # Validate provider configuration
+        providers_config = self.config.get("providers", {})
+        if not providers_config:
+            raise ValueError("At least one provider must be configured")
+        
+        # Check that at least one provider is enabled
+        enabled_providers = [
+            provider for provider, config in providers_config.items()
+            if config.get("enabled", False)
+        ]
+        if not enabled_providers:
+            raise ValueError("At least one provider must be enabled")
+        
+        # Validate LB configuration for enabled providers
+        for provider, provider_config in providers_config.items():
+            if provider_config.get("enabled", False):
+                lb_config = provider_config.get("load_balancer", {})
+                if not lb_config.get("primary"):
+                    raise ValueError(f"Primary Load Balancer URL required for enabled provider: {provider}")
     
     def get(self, path: str, default: Any = None) -> Any:
         """Get configuration value by dot-separated path"""

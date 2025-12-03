@@ -6,7 +6,7 @@ from datetime import datetime
 from app.database.connection import get_db
 from app.service.kafka_service import get_kafka_service
 from app.service.minio_client import get_minio_client
-from app.service.gpu_client import get_gpu_client
+from app.service.lb_client import get_lb_client
 from app.service.queue_manager import get_queue_manager
 from app.service.config import get_config
 from models.dto import HealthResponse
@@ -22,7 +22,7 @@ async def health_check():
     db_connected = False
     kafka_connected = False
     minio_connected = False
-    gpu_nodes_reachable = False
+    lb_reachable = False
     
     try:
         # Check database
@@ -46,16 +46,20 @@ async def health_check():
         logger.error(f"MinIO health check failed: {e}")
     
     try:
-        # Check GPU nodes (at least one reachable)
-        gpu_client = get_gpu_client()
-        config = get_config()
-        gpu_nodes = config.get("gpu_nodes", [])
-        
-        if gpu_nodes:
-            # Check first node as sample
-            gpu_nodes_reachable = gpu_client.health_check(gpu_nodes[0])
+        # Check Load Balancers for enabled providers
+        providers_config = config.get("providers", {})
+        lb_reachable = False
+        for provider, provider_config in providers_config.items():
+            if provider_config.get("enabled", False):
+                try:
+                    lb_client = get_lb_client(provider)
+                    if lb_client.health_check("primary") or lb_client.health_check("secondary"):
+                        lb_reachable = True
+                        break
+                except:
+                    pass
     except Exception as e:
-        logger.error(f"GPU nodes health check failed: {e}")
+        logger.error(f"Load Balancer health check failed: {e}")
     
     status = "ok" if all([db_connected, kafka_connected, minio_connected]) else "degraded"
     
@@ -64,14 +68,13 @@ async def health_check():
         db_connected=db_connected,
         kafka_connected=kafka_connected,
         minio_connected=minio_connected,
-        gpu_nodes_reachable=gpu_nodes_reachable
+        lb_reachable=lb_reachable
     )
 
 
 @router.get("/metrics")
 async def metrics():
-    """Prometheus metrics endpoint (placeholder)"""
-    # TODO: Implement Prometheus metrics
+    """Prometheus metrics endpoint"""
     queue_manager = get_queue_manager()
     queue_metrics = queue_manager.get_metrics()
     

@@ -1,6 +1,7 @@
 """Try-on job router"""
 import logging
 import uuid
+import json
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, Header, Depends
 from typing import Optional
@@ -30,20 +31,45 @@ async def create_job(
     request: CreateJobRequest,
     _: bool = Depends(verify_auth)
 ):
-    """Create a new VTON job"""
+    """Create a new VTON job and enqueue it"""
     try:
+        # Check if provider is enabled
+        config = get_config()
+        providers_config = config.get("providers", {})
+        provider_config = providers_config.get(request.provider.value, {})
+        
+        if not provider_config.get("enabled", False):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Provider '{request.provider.value}' is disabled"
+            )
+        
         # Generate job ID
         job_id = str(uuid.uuid4())
         
         # Get database connection
         db = get_db()
         
-        # Validate storage keys for Flux provider
+        # Validate storage keys based on provider
         storage_keys_dict = request.storage_keys.dict()
-        if not storage_keys_dict.get("user_image") or not storage_keys_dict.get("user_mask"):
+        provider = request.provider.value
+        
+        if provider == "flux":
+            if not storage_keys_dict.get("user_image") or not storage_keys_dict.get("user_mask"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Flux provider requires user_image and user_mask"
+                )
+        elif provider == "qwen":
+            if not storage_keys_dict.get("masked_user_image"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Qwen provider requires masked_user_image"
+                )
+        else:
             raise HTTPException(
                 status_code=400,
-                detail="Flux provider requires user_image and user_mask"
+                detail=f"Unsupported provider: {provider}"
             )
         
         # Create job record
@@ -51,7 +77,7 @@ async def create_job(
             job_id=job_id,
             user_id=request.user_id,
             session_id=request.session_id,
-            provider=request.provider.value,
+            provider=provider,
             storage_keys=storage_keys_dict,
             config=request.config,
             status=JobStatus.QUEUED.value,
@@ -68,7 +94,7 @@ async def create_job(
                 "event": "job_created",
                 "job_id": job_id,
                 "user_id": request.user_id,
-                "provider": request.provider.value,
+                "provider": provider,
                 "status": JobStatus.QUEUED.value
             }
         )
@@ -79,21 +105,23 @@ async def create_job(
             "job_id": job_id,
             "user_id": request.user_id,
             "session_id": request.session_id,
-            "provider": request.provider.value,
-            "storage_keys": request.storage_keys.dict(),
+            "provider": provider,
+            "storage_keys": storage_keys_dict,
             "config": request.config
         }
         
-        if not queue_manager.enqueue(request.provider.value, job_data):
+        if not queue_manager.enqueue(provider, job_data):
             # Queue full - this shouldn't happen often, but handle it
             logger.warning(
-                f"Queue full for provider {request.provider.value}, job {job_id}",
-                extra={"event": "queue_full", "job_id": job_id, "provider": request.provider.value}
+                f"Queue full for provider {provider}, job {job_id}",
+                extra={"event": "queue_full", "job_id": job_id, "provider": provider}
             )
             # Job is still in DB as QUEUED, will be picked up later
         
         return CreateJobResponse(job_id=job_id, status=JobStatus.QUEUED)
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error creating job: {e}", exc_info=True, extra={"event": "job_creation_error"})
         raise HTTPException(status_code=503, detail="Internal server error")

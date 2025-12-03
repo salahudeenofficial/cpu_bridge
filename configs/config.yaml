@@ -19,41 +19,34 @@ auth:
   # Secret for CPU Bridge → GPU Servers communication
   bridge_to_gpu_secret: "${BRIDGE_TO_GPU_SECRET:-123}"
 
-# GPU Node Configuration
-gpu_nodes:
-  # Flux Provider Nodes
-  - node_id: "flux-gpu-1"
-    base_url: "${FLUX_GPU_1_URL:-http://64.62.194.202:21592}"
-    provider: "flux"
-    timeout_seconds: 30
-    retry_attempts: 3
-
-# Scheduler Configuration
-scheduler:
-  # Polling interval for checking queues (seconds)
-  poll_interval_seconds: 2
-  
-  # Flux scheduler settings
+# Provider Configuration
+providers:
   flux:
     enabled: true
-    poll_interval_seconds: 10
-    max_concurrent_jobs: 10
-    round_robin_enabled: true
+    load_balancer:
+      primary: "${FLUX_LB_PRIMARY:-http://localhost:8080}"
+      secondary: "${FLUX_LB_SECONDARY:-http://localhost:8081}"
+    queue:
+      max_size: 10000
+      timeout_seconds: 3600
+    retry_delay_seconds: 5  # Delay before retry after 429 response
   
-  # Job timeout (seconds) - jobs in RUNNING state older than this are marked TIMEOUT
-  job_timeout_seconds: 120
-  
-  # Watchdog scan interval (seconds)
-  watchdog_scan_interval_seconds: 30
+  qwen:
+    enabled: true
+    load_balancer:
+      primary: "${QWEN_LB_PRIMARY:-http://localhost:8082}"
+      secondary: "${QWEN_LB_SECONDARY:-http://localhost:8083}"
+    queue:
+      max_size: 10000
+      timeout_seconds: 3600
+    retry_delay_seconds: 5  # Delay before retry after 429 response
 
-# Queue Configuration
-queues:
-  # Maximum queue size (0 = unlimited)
-  max_size: 10000
-  
-  # Queue timeout for jobs waiting (seconds)
-  # Jobs waiting longer than this will be marked as failed
-  queue_timeout_seconds: 3600
+# Load Balancer Common Settings
+load_balancer:
+  # Timeout for LB requests (seconds)
+  timeout_seconds: 30
+  # Retry attempts for failed requests
+  retry_attempts: 3
 
 # Kafka Configuration
 kafka:

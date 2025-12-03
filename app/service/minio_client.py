@@ -72,7 +72,7 @@ class MinIOClient:
         
         Args:
             storage_keys: Dictionary with image keys
-            provider: "flux"
+            provider: "flux" or "qwen"
             
         Returns:
             Dictionary mapping image type to bytes (or None if error)
@@ -84,8 +84,12 @@ class MinIOClient:
             images["user_image"] = self.download_object(storage_keys.get("user_image"))
             images["user_mask"] = self.download_object(storage_keys.get("user_mask"))
             images["garment_image"] = self.download_object(storage_keys.get("garment_image"))
+        elif provider == "qwen":
+            # Qwen requires: masked_user_image, garment_image
+            images["masked_user_image"] = self.download_object(storage_keys.get("masked_user_image"))
+            images["garment_image"] = self.download_object(storage_keys.get("garment_image"))
         else:
-            logger.error(f"Invalid provider: {provider}. Only 'flux' is supported.")
+            logger.error(f"Invalid provider: {provider}. Supported: 'flux', 'qwen'")
             return {}
         
         # Check if all required images were downloaded

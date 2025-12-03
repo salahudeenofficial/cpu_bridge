@@ -7,7 +7,7 @@ from typing import Optional, Dict, Any
 
 from app.service.scheduler import BaseScheduler
 from app.service.queue_manager import get_queue_manager
-from app.service.gpu_client import get_gpu_client
+from app.service.lb_client import get_lb_client
 from app.service.minio_client import get_minio_client
 from app.service.config import get_config
 from app.database.connection import get_db
@@ -21,23 +21,25 @@ class QwenScheduler(BaseScheduler, threading.Thread):
     
     def __init__(self):
         config = get_config()
-        gpu_client = get_gpu_client()
-        qwen_nodes = gpu_client.get_gpu_nodes("qwen")
         
-        BaseScheduler.__init__(self, "qwen", qwen_nodes)
+        BaseScheduler.__init__(self, "qwen", [])  # No GPU nodes in LB architecture
         threading.Thread.__init__(self, daemon=True, name="QwenScheduler")
         
         self.queue_manager = get_queue_manager()
-        self.gpu_client = gpu_client
+        self.lb_client = get_lb_client("qwen")
         self.minio_client = get_minio_client()
         self.db = get_db()
         
+        # Get provider-specific config
+        providers_config = config.get("providers", {})
+        qwen_config = providers_config.get("qwen", {})
+        self.retry_delay = qwen_config.get("retry_delay_seconds", 5)
+        
         scheduler_config = config.get("scheduler", {})
-        qwen_config = scheduler_config.get("qwen", {})
-        self.poll_interval = qwen_config.get("poll_interval_seconds", scheduler_config.get("poll_interval_seconds", 2))
+        self.poll_interval = scheduler_config.get("poll_interval_seconds", 2)
         self.running = False
         
-        logger.info(f"Qwen scheduler initialized with {len(qwen_nodes)} nodes")
+        logger.info("Qwen scheduler initialized (using Load Balancer)")
     
     def run(self):
         """Main scheduler loop"""
@@ -67,15 +69,6 @@ class QwenScheduler(BaseScheduler, threading.Thread):
         logger.info(f"Processing Qwen job {job_id}")
         
         try:
-            # Find available GPU node (round-robin)
-            node = self.find_available_node(self.gpu_client)
-            
-            if not node:
-                # All nodes busy, put job back in queue
-                logger.debug(f"All Qwen nodes busy, re-queuing job {job_id}")
-                self.queue_manager.enqueue("qwen", job_data)
-                return
-            
             # Download images from MinIO
             storage_keys = job_data.get("storage_keys", {})
             images = self.minio_client.download_images(storage_keys, "qwen")
@@ -86,41 +79,39 @@ class QwenScheduler(BaseScheduler, threading.Thread):
                 self._mark_job_failed(job_id, "Failed to download images from MinIO")
                 return
             
-            # Dispatch job to GPU
-            response = self.gpu_client.dispatch_job(node, job_data, images)
+            # Forward job to Load Balancer
+            response, status_code = self.lb_client.forward_job(job_data, images)
             
-            if not response:
-                logger.error(f"Failed to dispatch job {job_id} to {node.get('node_id')}")
-                self._mark_job_failed(job_id, "Failed to dispatch to GPU")
-                return
-            
-            if response.get("status") == "ACCEPTED":
-                # Job accepted, update DB
-                self._mark_job_running(job_id, node.get("node_id"))
-                logger.info(f"Job {job_id} dispatched to {node.get('node_id')}")
-            elif response.get("status") == "REJECTED_BUSY":
-                # Node became busy, try next node or re-queue
-                logger.warning(f"Job {job_id} rejected by {node.get('node_id')} (busy), re-queuing")
-                self.queue_manager.enqueue("qwen", job_data)
+            if status_code == 202:
+                # Job accepted by LB - remove from queue, mark as RUNNING
+                self._mark_job_running(job_id, "qwen-lb")
+                logger.info(f"Job {job_id} accepted by Qwen LB, marked as RUNNING")
+            elif status_code == 429:
+                # LB busy - keep in queue, wait before retry
+                logger.warning(f"Job {job_id} rejected by Qwen LB (busy), will retry after {self.retry_delay}s")
+                time.sleep(self.retry_delay)
+                # Job stays in queue, will be retried on next poll
             else:
-                logger.error(f"Unexpected response for job {job_id}: {response}")
-                self._mark_job_failed(job_id, f"Unexpected GPU response: {response.get('status')}")
+                # Error occurred
+                error_msg = f"Failed to forward job to Qwen LB (status: {status_code})"
+                logger.error(f"{error_msg} for job {job_id}")
+                self._mark_job_failed(job_id, error_msg)
                 
         except Exception as e:
             logger.error(f"Error processing Qwen job {job_id}: {e}", exc_info=True)
             self._mark_job_failed(job_id, str(e))
     
-    def _mark_job_running(self, job_id: str, gpu_node_id: str):
+    def _mark_job_running(self, job_id: str, lb_id: str):
         """Mark job as running in database"""
         try:
             with self.db.get_session() as session:
                 job = session.query(VtonJob).filter(VtonJob.job_id == job_id).first()
                 if job:
                     job.status = "RUNNING"
-                    job.gpu_node_id = gpu_node_id
+                    job.gpu_node_id = lb_id  # Store LB identifier
                     job.started_at = datetime.utcnow()
                     session.commit()
-                    logger.info(f"Job {job_id} marked as RUNNING on {gpu_node_id}")
+                    logger.info(f"Job {job_id} marked as RUNNING on {lb_id}")
         except Exception as e:
             logger.error(f"Error marking job {job_id} as running: {e}")
     
